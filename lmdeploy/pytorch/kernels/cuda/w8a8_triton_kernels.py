@@ -385,7 +385,8 @@ def rms_norm_quant_kernel(
     weight,
     output,
     out_scale,
-    input_row_stride: tl.constexpr,
+    input_row_stride,
+    output_row_stride,
     eps: tl.constexpr,
     N_COLS: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -394,24 +395,26 @@ def rms_norm_quant_kernel(
     IS_FLOATING_POINT: tl.constexpr,
 ):
     """Rms norm kernel."""
-    prog_id = tl.program_id(0)
+    prog_id = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_N)
+    mask = offsets < N_COLS
 
-    w = tl.load(weight + offsets, mask=offsets < N_COLS)
+    w = tl.load(weight + offsets, mask=mask, other=0.0)
 
     x_ptr = input + prog_id * input_row_stride
-    x = tl.load(x_ptr + offsets, mask=offsets < N_COLS)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
     out = _compute_rms_norm(x, w, eps, N_COLS)
 
     scale = tl.max(tl.abs(out)).to(tl.float32) / Q_MAX
     out_s_ptr = out_scale + prog_id
     tl.store(out_s_ptr, scale)
-    out = out / scale
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    out = tl.where(scale > 0.0, out / safe_scale, 0.0)
     if not IS_FLOATING_POINT:
         out = tl_round(out)
     out = tl.clamp(out, Q_MIN, Q_MAX)
-    out_ptr = output + prog_id * input_row_stride
-    tl.store(out_ptr + offsets, out, mask=offsets < N_COLS)
+    out_ptr = output + prog_id * output_row_stride
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 @triton.jit
@@ -422,8 +425,10 @@ def add_rms_norm_quant_kernel(
     output,
     out_scale,
     out_residual,
-    input_row_stride: tl.constexpr,
-    residual_row_stride: tl.constexpr,
+    input_row_stride,
+    residual_row_stride,
+    output_row_stride,
+    out_residual_row_stride,
     eps: tl.constexpr,
     N_COLS: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -432,32 +437,34 @@ def add_rms_norm_quant_kernel(
     IS_FLOATING_POINT: tl.constexpr,
 ):
     """Rms norm kernel."""
-    prog_id = tl.program_id(0)
+    prog_id = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_N)
+    mask = offsets < N_COLS
 
-    w = tl.load(weight + offsets, mask=offsets < N_COLS)
+    w = tl.load(weight + offsets, mask=mask, other=0.0)
 
     x_ptr = input + prog_id * input_row_stride
-    x = tl.load(x_ptr + offsets, mask=offsets < N_COLS)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
     res_ptr = residual + prog_id * residual_row_stride
-    res = tl.load(res_ptr + offsets, mask=offsets < N_COLS)
+    res = tl.load(res_ptr + offsets, mask=mask, other=0.0)
 
     new_x = x + res
-    out_res_ptr = out_residual + prog_id * residual_row_stride
-    tl.store(out_res_ptr + offsets, new_x, mask=offsets < N_COLS)
+    out_res_ptr = out_residual + prog_id * out_residual_row_stride
+    tl.store(out_res_ptr + offsets, new_x, mask=mask)
 
     out = _compute_rms_norm(new_x, w, eps, N_COLS)
 
     scale = tl.max(tl.abs(out)).to(tl.float32) / Q_MAX
     out_s_ptr = out_scale + prog_id
     tl.store(out_s_ptr, scale)
-    out = out / scale
+    safe_scale = tl.where(scale > 0.0, scale, 1.0)
+    out = tl.where(scale > 0.0, out / safe_scale, 0.0)
     if not IS_FLOATING_POINT:
         out = tl_round(out)
     out = tl.clamp(out, Q_MIN, Q_MAX)
-    out_ptr = output + prog_id * input_row_stride
-    tl.store(out_ptr + offsets, out, mask=offsets < N_COLS)
+    out_ptr = output + prog_id * output_row_stride
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 def rms_norm_dynamic_quant(x, w, eps, residual=None, quant_dtype=torch.int8):
@@ -467,21 +474,27 @@ def rms_norm_dynamic_quant(x, w, eps, residual=None, quant_dtype=torch.int8):
     RMS normalization on the reshaped `x` using a Triton kernel `rms_norm_quant_kernel`.
     """
     qdtype_info = torch.finfo(quant_dtype) if quant_dtype.is_floating_point else torch.iinfo(quant_dtype)
-    y = torch.empty_like(x, dtype=quant_dtype)
-    scale = x.new_empty(x.shape[:-1] + (1, ), dtype=torch.float32)
-
+    orig_shape = x.shape
     feat_size = w.shape[0]
-    seq_len = x.numel() // x.size(-1)
-    input_stride = x.stride(-2)
+    y = torch.empty(orig_shape, device=x.device, dtype=quant_dtype)
+    scale = torch.empty(orig_shape[:-1] + (1, ), device=x.device, dtype=torch.float32)
+
+    x_2d = x if x.dim() == 2 else x.reshape(-1, feat_size)
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    seq_len = x_2d.shape[0]
+    input_stride = x_2d.stride(0)
+    output_stride = feat_size
     BLOCK_N = triton.next_power_of_2(feat_size)
     grid = (seq_len, )
 
     if residual is None:
-        rms_norm_quant_kernel[grid](x,
+        rms_norm_quant_kernel[grid](x_2d,
                                     w,
                                     y,
                                     scale,
                                     input_row_stride=input_stride,
+                                    output_row_stride=output_stride,
                                     eps=eps,
                                     N_COLS=feat_size,
                                     BLOCK_N=BLOCK_N,
@@ -492,16 +505,21 @@ def rms_norm_dynamic_quant(x, w, eps, residual=None, quant_dtype=torch.int8):
                                     num_stages=2)
         return y, scale
     else:
-        out_residual = torch.empty_like(x)
-        res_stride = residual.stride(-2)
-        add_rms_norm_quant_kernel[grid](x,
+        out_residual = torch.empty(orig_shape, device=x.device, dtype=x.dtype)
+        res_2d = residual if residual.dim() == 2 else residual.reshape(-1, feat_size)
+        if res_2d.stride(-1) != 1:
+            res_2d = res_2d.contiguous()
+        res_stride = res_2d.stride(0)
+        add_rms_norm_quant_kernel[grid](x_2d,
                                         w,
-                                        residual,
+                                        res_2d,
                                         y,
                                         scale,
                                         out_residual,
                                         input_row_stride=input_stride,
                                         residual_row_stride=res_stride,
+                                        output_row_stride=output_stride,
+                                        out_residual_row_stride=output_stride,
                                         eps=eps,
                                         N_COLS=feat_size,
                                         BLOCK_N=BLOCK_N,
